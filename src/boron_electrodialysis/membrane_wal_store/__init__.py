@@ -2,6 +2,7 @@
 
 from .contracts import (
     CommitReceipt,
+    EpochConflictError,
     LedgerStateSnapshot,
     RetractionReceipt,
     RevisionConflictError,
@@ -16,6 +17,7 @@ from .service import (
 
 __all__ = [
     "CommitReceipt",
+    "EpochConflictError",
     "LedgerStateSnapshot",
     "MembraneWalStoreService",
     "RetractionReceipt",

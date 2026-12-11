@@ -6,7 +6,7 @@ The `boron_electrodialysis.cli` entry point exposes four subcommands:
 
 - `demo`: Loads `sample_data/brine_stack_east.json` and `sample_data/brine_stack_west.json`, commits both cycles with microbatch splitting, quarantines the fouled west stack (`STACK-W03`), drops future/wash/padded cells, and emits structured JSON.
 - `bench --items N --batches B`: Benchmarks end-to-end ingestion, alignment, quarantine, exact rational reduction, gradient updates, and SQLite WAL commits, reporting `throughput_cells_per_sec`, `p95_ms`, and `peak_memory_kb`.
-- `fault-replay`: Executes eight permutation/chunking/sharding/padding schedules, verifies stale revision blocking, idempotent replay, exact retraction parity, multi-module rollback isolation, and runs the `tracemalloc` linear-memory probe.
+- `fault-replay`: Executes eight permutation/chunking/sharding/padding schedules, verifies stale revision blocking, idempotent replay, exact retraction parity, multi-module rollback isolation, the cross-retraction rollback reconciliation plus old-generation (epoch/key-seal) penetration suite (`branch_fence_replay`, 21 checks), and runs the `tracemalloc` linear-memory probe.
 - `serve --host 0.0.0.0 --port 8080 --db /path/to/ledger.sqlite3`: Starts the standard-library `ThreadingHTTPServer`.
 
 ## 2. Numerical Guarantees Checklist
@@ -19,6 +19,9 @@ The `boron_electrodialysis.cli` entry point exposes four subcommands:
 
 ## 3. Troubleshooting Common Faults
 
-- **409 Conflict on commit**: Fetch `GET /api/v1/stacks/revisions`, read `ledger.active_revision`, and retry with updated `expected_revision` (or reuse the same `batch_key` for safe idempotent retries).
-- **Quarantined stack false positive**: Inspect `fouling.decisions` in the commit response to compare `mean_resistance_ohm_cm2` and `robust_zscore` against `FoulingPolicy` thresholds.
-- **Recovery after bad cycle**: Invoke `POST /api/v1/stacks/retract` to remove one isolated faulty batch key, or `POST /api/v1/stacks/rollback` to restore an earlier known-good revision across all accumulators.
+- **409 Conflict on commit**: Fetch `GET /api/v1/stacks/revisions`, read `ledger.active_revision` and `ledger.epoch`, and retry with updated `expected_revision` / `expected_epoch` (or reuse the same `batch_key` for safe idempotent retries while the key is still `committed`).
+- **409 `expected branch epoch ... != active epoch ...`**: A rollback opened a new branch generation after this writer cached its fence. Refresh `/healthz` (or `/revisions`) and resend with the current `expected_epoch`; the old write must not be replayed against the new branch.
+- **409 `batch_key ... was isolated by a rollback ...`**: The key belonged to a sealed (`rolled_back`) branch segment and can never be resurrected under the same key. Submit the late/corrected payload under a new `batch_key`.
+- **Retract fails after a rollback that crossed the retraction point**: The rollback reconciles crossed retractions automatically — the restored normal batch is `committed` again and retractable. If a retract still returns 409, inspect the key status in `ledger.revisions`/`stack_commits` and confirm you are not double-retracting.
+- **Quarantined stack false positive**: Inspect `fouling.decisions` in the commit response to compare `mean_resistance_ohm_cm2` and `robust_zscore` against `FoulingPolicy` thresholds; very small batches (one cell per stack) can inflate robust Z, so prefer multi-cell cycles.
+- **Recovery after bad cycle**: Invoke `POST /api/v1/stacks/retract` to remove one isolated faulty batch key, or `POST /api/v1/stacks/rollback` to restore an earlier known-good revision across all accumulators. Rollback reconciles batch statuses, fouling holds, exact report signature, and weights to the target revision and advances the epoch fence.

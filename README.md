@@ -23,6 +23,8 @@ PYTHONPATH=src python3 -m boron_electrodialysis.cli bench --items 240 --batches 
 
 # 运行多调度重排等价、延迟撤回、过时版本拦截与线性内存探测
 PYTHONPATH=src python3 -m boron_electrodialysis.cli fault-replay
+# 其中 branch_fence_replay 专项验证跨撤回回滚后的批次/隔离单/权重一致性，
+# 以及回滚后旧纪元迟到写入（旧 revision/epoch、同键重试、迟到撤回）的可靠拦截。
 
 # 启动标准库多线程 HTTP 服务
 PYTHONPATH=src python3 -m boron_electrodialysis.cli serve --host 127.0.0.1 --port 8080
@@ -37,7 +39,7 @@ PYTHONPATH=src python3 -m boron_electrodialysis.cli serve --host 127.0.0.1 --por
 3. `stack_shard_merge`：基于 `fractions.Fraction` 的定标精确有理数分片归约器，保证单条、微批、整批、乱序、多分片与含占位掩码调度下的位级等价，并支持精确可逆撤回与版本快照恢复。
 4. `fouling_quarantine`：结垢与污染异常膜堆识别、平滑衰减与硬隔离仲裁，内置极大/极小电导评分的峰值平移指数归一化及过期版本拦截。
 5. `voltage_accum`：脱盐率校准权重微批梯度累加器，具备 L2 范数裁剪、电极倒极衰减调度与膜堆版本门禁。
-6. `membrane_wal_store`：基于 SQLite WAL 模式的检查点账本（`membrane_revisions`、`stack_commits`、`fouling_holds`），通过 `BEGIN IMMEDIATE` 实现乐观并发控制、幂等提交键去重、延迟分片撤回与版本回滚。
+6. `membrane_wal_store`：基于 SQLite WAL 模式的检查点账本（`membrane_revisions`、`stack_commits`、`fouling_holds`、`ledger_meta`），通过 `BEGIN IMMEDIATE` 实现乐观并发控制、幂等提交键去重、延迟分片撤回与版本回滚；回滚时对齐跨撤回点的批次状态/隔离单并推进单调 `epoch` 分支纪元围栏，配合全局单调不复用的 revision 拦截回滚后旧版迟到写入。
 7. `desalt_verifier`：多调度重排/分片/填充位级等价套件、故障回放验证器及基于 `tracemalloc` 的线性内存界探针。
 
 上层由 `pipeline.py`、`http_api.py` 与 `cli.py` 串联各子系统，详细设计与接口契约见 [docs/DESIGN.md](docs/DESIGN.md)、[docs/SPEC.md](docs/SPEC.md) 与 [docs/OPERATIONS.md](docs/OPERATIONS.md)。
@@ -46,12 +48,12 @@ PYTHONPATH=src python3 -m boron_electrodialysis.cli serve --host 127.0.0.1 --por
 
 服务默认监听 `8080` 端口，提供以下 JSON 接口：
 
-- `GET /healthz`：健康检查与当前活跃膜堆版本号。
+- `GET /healthz`：健康检查与当前活跃膜堆版本号、分支纪元 `epoch`。
 - `GET /routes`：返回全部已注册路由说明。
-- `GET /api/v1/stacks/revisions`：查询当前 SQLite WAL 账本修订历史、有效结垢隔离记录、精确归约指标与校准权重。
-- `POST /api/v1/stacks/commit`：提交一个周期的膜对遥测集合，支持幂等 `batch_key`、乐观并发 `expected_revision`、电极倒极标记 `polarity_reversed` 与微批切分大小 `micro_chunk_size`。
-- `POST /api/v1/stacks/retract`：对已提交的延迟或异常分片执行精确有理数减法撤回并记录新版本。
-- `POST /api/v1/stacks/rollback`：将账本与下游归约器、隔离表及权重累加器原子回滚至指定目标版本。
+- `GET /api/v1/stacks/revisions`：查询当前 SQLite WAL 账本修订历史、有效结垢隔离记录、精确归约指标与校准权重（含 `epoch`）。
+- `POST /api/v1/stacks/commit`：提交一个周期的膜对遥测集合，支持幂等 `batch_key`、乐观并发 `expected_revision`、分支纪元围栏 `expected_epoch`、电极倒极标记 `polarity_reversed` 与微批切分大小 `micro_chunk_size`。
+- `POST /api/v1/stacks/retract`：对已提交的延迟或异常分片执行精确有理数减法撤回并记录新版本（可选 `expected_epoch`）。
+- `POST /api/v1/stacks/rollback`：将账本与下游归约器、隔离表及权重累加器原子回滚至指定目标版本；自动调和跨越撤回点的批次状态与隔离单，并推进 `epoch`。
 
 ## 二期演进方向
 

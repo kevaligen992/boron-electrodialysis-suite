@@ -18,8 +18,10 @@ from boron_electrodialysis.fouling_quarantine import (
 )
 from boron_electrodialysis.ion_flux_align import IonFluxAlignService
 from boron_electrodialysis.membrane_wal_store import (
+    EpochConflictError,
     MembraneWalStoreService,
     RevisionConflictError,
+    StoreError,
 )
 from boron_electrodialysis.stack_shard_merge import StackShardMergeService
 from boron_electrodialysis.voltage_accum import VoltageAccumService
@@ -242,3 +244,197 @@ class DesaltVerifierService:
             rollback_isolation_verified=rollback_ok,
             details={"schedules_verified": len(parity.outcomes), "retraction_signature_match": retraction_exact, "rollback_target_revision": 1},
         )
+
+    def run_branch_fence_replay(self) -> dict[str, object]:
+        """Replay the rollback-across-retraction incident and late old-write penetration.
+
+        Verifies, through the full pipeline/HTTP-facing API:
+        1. A rollback crossing a retraction point reconciles batch statuses,
+           fouling holds, exact report signature, and ledger weights to the target
+           revision, and the restored normal batch can be retracted again.
+        2. Late writes bound to the superseded generation (stale revision token,
+           stale epoch token, same-key retry of a rolled-back batch, late
+           retraction) are all rejected with conflicts and cannot advance state.
+        3. A current-generation write continues on the monotonic high revision
+           sequence without number reuse.
+        """
+        # Lazy import: pipeline imports this verifier package at module load.
+        from boron_electrodialysis.pipeline import ElectrodialysisPipeline
+
+        base_ts = 1_733_700_000_000
+        cutoff = base_ts + 60_000
+
+        def _dicts(seed: int, n: int = 6) -> list[dict[str, object]]:
+            return [r.to_dict() for r in generate_synthetic_readings(n, base_ts_ms=base_ts, seed=seed)]
+
+        foul_rows: list[dict[str, object]] = [
+            {
+                "cell_id": "CELL-FENCE-FOUL-1", "stack_id": "STACK-FENCE-FOUL",
+                "sample_ts_ms": base_ts + 1_000, "boron_mg_l": 430.0,
+                "feed_salinity_g_l": 190.0, "diluate_salinity_g_l": 50.0,
+                "limiting_current_a_m2": 350.0, "applied_current_a_m2": 290.0,
+                "stack_voltage_v": 29.0, "conductivity_ms_cm": 52.0,
+                "membrane_resistance_ohm_cm2": 28.5,
+            },
+            {
+                "cell_id": "CELL-FENCE-FOUL-2", "stack_id": "STACK-FENCE-FOUL",
+                "sample_ts_ms": base_ts + 2_000, "boron_mg_l": 432.0,
+                "feed_salinity_g_l": 191.0, "diluate_salinity_g_l": 51.0,
+                "limiting_current_a_m2": 351.0, "applied_current_a_m2": 291.0,
+                "stack_voltage_v": 29.2, "conductivity_ms_cm": 48.0,
+                "membrane_resistance_ohm_cm2": 30.0,
+            },
+        ]
+
+        def _m_only_signature(records: list[dict[str, object]]) -> tuple[int, str, ...]:
+            policy = IngestWindowPolicy(base_ts, cutoff)
+            summary = BrineCellIngestService().ingest_mappings(records, policy)
+            aligned = IonFluxAlignService().align_cells(summary.accepted)
+            merger = StackShardMergeService()
+            return merger.finalize_report(
+                merger.build_shard_from_aligned(aligned.cells)
+            ).exact_signature
+
+        checks: dict[str, bool] = {}
+        details: dict[str, object] = {}
+        pipeline = ElectrodialysisPipeline(":memory:")
+        try:
+            n_payload = _dicts(101) + foul_rows
+            m_payload = _dicts(202)
+            p_payload = _dicts(303)
+            x_payload = _dicts(404)
+            q_payload = _dicts(505)
+
+            r_n = pipeline.commit_stack_batch(
+                "fence-normal-N", n_payload, base_ts, cutoff, expected_revision=0
+            )
+            checks["normal_batch_quarantines_foul_stack"] = (
+                r_n["receipt"]["revision"] == 1
+                and "STACK-FENCE-FOUL" in r_n["receipt"]["quarantined_stacks"]
+            )
+
+            r_m = pipeline.commit_stack_batch(
+                "fence-batch-M", m_payload, base_ts, cutoff, expected_revision=1
+            )
+            target_signature = r_m["report"]["exact_signature"]
+            target_weights = r_m["voltage_step"]["updated_weights"]
+            checks["target_revision_is_2"] = r_m["receipt"]["revision"] == 2
+
+            pipeline.retract_stack_batch("fence-normal-N", "fence_late_retraction")
+            r_p = pipeline.commit_stack_batch(
+                "fence-old-P", p_payload, base_ts, cutoff, expected_revision=3
+            )
+            checks["old_branch_head_is_4"] = r_p["receipt"]["revision"] == 4
+
+            rb = pipeline.rollback_revision(2)
+            rb_meta = rb["rollback"]
+            ledger = pipeline.get_revisions_state()["ledger"]
+            db_holds = sorted(str(h["stack_id"]) for h in ledger["active_holds"])
+            mem_holds = sorted(pipeline.quarantine.get_active_holds().keys())
+            n_receipt = pipeline.store.find_committed_batch("fence-normal-N")
+
+            checks["rollback_opens_new_epoch"] = rb_meta["epoch"] == 2
+            checks["crossed_retraction_commit_restored"] = rb_meta["restored_commits"] >= 1
+            checks["crossed_retraction_holds_reactivated"] = rb_meta["restored_holds"] >= 1
+            checks["ledger_active_revision_restored"] = ledger["active_revision"] == 2
+            checks["ledger_active_commit_count_matches_report"] = (
+                ledger["total_active_commits"] == 2
+            )
+            checks["report_signature_matches_target_ledger"] = (
+                pipeline.get_revisions_state()["report"]["exact_signature"] == target_signature
+            )
+            checks["weights_match_target_ledger"] = (
+                pipeline.get_revisions_state()["weights"]["weights"] == list(target_weights)
+            )
+            checks["batch_hold_ledger_memory_rollback_aligned"] = (
+                db_holds == mem_holds == rb["active_holds"] == ["STACK-FENCE-FOUL"]
+            )
+            checks["restored_normal_batch_is_committed"] = (
+                n_receipt is not None and n_receipt.revision == 1
+            )
+
+            # The restored normal batch must be retractable again, with exact parity.
+            rr_again = pipeline.retract_stack_batch(
+                "fence-normal-N", "retry_after_cross_rollback"
+            )
+            checks["restored_batch_reretraction_exact"] = (
+                list(rr_again["report"]["exact_signature"]) == list(_m_only_signature(m_payload))
+            )
+            state_after = pipeline.get_revisions_state()
+            checks["after_reretract_ledger_count_and_holds_consistent"] = (
+                state_after["ledger"]["total_active_commits"] == 1
+                and sorted(str(h["stack_id"]) for h in state_after["ledger"]["active_holds"]) == []
+                and sorted(pipeline.quarantine.get_active_holds().keys()) == []
+                and rr_again["retraction"]["deactivated_hold_stacks"] == ["STACK-FENCE-FOUL"]
+            )
+
+            active_rev = pipeline.store.get_active_revision()
+            active_epoch = pipeline.store.get_epoch()
+
+            def _expect_conflict(name: str, fn: object, exc_type: type[Exception]) -> None:
+                try:
+                    fn()  # type: ignore[operator]
+                    checks[name] = False
+                except exc_type:
+                    checks[name] = True
+                except Exception as exc:  # noqa: BLE001 - diagnostic for the report
+                    checks[name] = False
+                    details[name + "_unexpected"] = f"{type(exc).__name__}: {exc}"
+
+            _expect_conflict(
+                "late_stale_revision_blocked",
+                lambda: pipeline.commit_stack_batch(
+                    "fence-late-stale", x_payload, base_ts, cutoff, expected_revision=3
+                ),
+                RevisionConflictError,
+            )
+            _expect_conflict(
+                "sealed_key_same_key_retry_blocked",
+                lambda: pipeline.commit_stack_batch("fence-old-P", p_payload, base_ts, cutoff),
+                RevisionConflictError,
+            )
+            _expect_conflict(
+                "stale_epoch_token_blocked",
+                lambda: pipeline.commit_stack_batch(
+                    "fence-late-epoch", x_payload, base_ts, cutoff,
+                    expected_revision=active_rev, expected_epoch=1,
+                ),
+                EpochConflictError,
+            )
+            _expect_conflict(
+                "late_retraction_of_rolled_back_batch_blocked",
+                lambda: pipeline.retract_stack_batch("fence-old-P"),
+                StoreError,
+            )
+            checks["blocked_writes_do_not_advance_state"] = (
+                pipeline.store.get_active_revision() == active_rev
+                and pipeline.store.get_epoch() == active_epoch
+            )
+
+            r_q = pipeline.commit_stack_batch(
+                "fence-new-Q", q_payload, base_ts, cutoff,
+                expected_revision=active_rev, expected_epoch=active_epoch,
+            )
+            checks["current_generation_commit_uses_monotonic_high_revision"] = (
+                r_q["receipt"]["revision"] == active_rev + 1
+                and r_q["receipt"]["epoch"] == active_epoch
+            )
+
+            # A second cross-retraction rollback must reconcile identically (cycle safe).
+            rb2 = pipeline.rollback_revision(2)
+            state3 = pipeline.get_revisions_state()
+            checks["repeated_cross_rollback_stays_consistent"] = (
+                rb2["rollback"]["restored_commits"] >= 1
+                and rb2["rollback"]["epoch"] == active_epoch + 1
+                and state3["ledger"]["total_active_commits"] == 2
+                and state3["report"]["exact_signature"] == target_signature
+                and pipeline.store.find_committed_batch("fence-normal-N") is not None
+            )
+        finally:
+            pipeline.close()
+
+        all_passed = all(checks.values())
+        details["checks"] = checks
+        details["passed"] = sum(1 for ok in checks.values() if ok)
+        details["total"] = len(checks)
+        return {"all_passed": all_passed, "checks": checks, "details": details}

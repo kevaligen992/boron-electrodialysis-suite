@@ -28,6 +28,27 @@ When a commit fails mid-flight or an operator issues a rollback to `target_revis
 
 When a previously committed late shard must be retracted without rolling back later healthy commits, `stack_shard_merge` performs exact rational subtraction over the serialized `ExactStackAccumulator` retrieved from `stack_commits`, eliminating floating-point cancellation residue.
 
+### 3.1 Cross-retraction rollback reconciliation
+
+A rollback target may lie *before* a retraction revision (the rollback crosses the retraction point). The naive `revision > target` sealing leaves the retracted batch's `stack_commits.status='retracted'` and its origin-revision `fouling_holds.active=0` untouched even though the restored target snapshot again contains that batch and its holds — the batch can no longer be retracted and the ledger contradicts the reducer/weights. The rollback transaction therefore reconciles lifecycle state against the target prefix:
+
+- commits born after the target become `rolled_back` (including commits already marked `retracted` inside the sealed segment);
+- a `retracted` commit at or before the target is restored to `committed` unless a `retract:<batch_key>` revision exists at or before the target (a retraction belonging to the retained prefix);
+- hold rows attached to batches effective at the target are reactivated, while holds of batches still retracted in the retained prefix stay inactive;
+- the rollback receipt reports `restored_commits`/`restored_holds` counts for audit.
+
+The pipeline then restores the exact target snapshots in all three in-memory modules; after a normal retraction it also aligns the quarantine hold dictionary with the ledger's effective active hold stack set. Repeating the cross-retraction rollback/retract cycle converges to the same state every time.
+
+### 3.2 Version fencing adjudication: monotonic revisions plus branch epoch
+
+After a rollback, late writers from the sealed branch must be intercepted without weakening numbering semantics. The system adjudicates the version-number tradeoff with a two-axis fence:
+
+- **Revision** remains the intuitive, contiguous-at-the-tip checkpoint coordinate, but allocation is `MAX(revision)+1` over the entire history, so numbers are globally monotonic and never reused after rollback. Issuing a *higher* revision for the new branch makes any old cached revision token incapable of aliasing a new-branch revision; stale `expected_revision` checks fail closed.
+- **Epoch** is a separate monotonic branch-generation counter in `ledger_meta`, stamped onto every revision and advanced by each rollback. Writers may present `expected_epoch` (exposed by health/revisions/receipts); a mismatch raises `EpochConflictError` (HTTP 409). The epoch distinguishes generations even when an old writer's base revision equals the rollback target's active revision.
+- A batch key sealed as `rolled_back` is permanently fenced from same-key recommit in a later epoch (409), closing the silent resurrection path where a retried old-branch key without tokens used `INSERT OR REPLACE` to re-enter the new branch and advance the active tip.
+
+All new fencing checks are O(1) primary-key/meta lookups inside the existing `BEGIN IMMEDIATE` transactions; rollback reconciliation is set-based over indexed revision columns, and the commit hot path retains its previous per-batch allocation and constant-size working state.
+
 ## 4. Phase-2 Extension Opportunities
 
 1. **Multi-stage brine temperature compensation**: Extend `FluxAlignmentConfig` and `IonFluxAlignService` to incorporate Arrhenius viscosity/conductivity corrections across brine temperature profiles.

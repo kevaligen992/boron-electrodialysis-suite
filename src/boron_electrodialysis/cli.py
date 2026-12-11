@@ -98,11 +98,15 @@ def run_fault_replay_command() -> dict[str, object]:
     """Run multi-schedule parity, stale/retraction fault replay, and memory probe."""
     verifier = DesaltVerifierService()
     faults = verifier.run_fault_replay_suite()
+    branch_fence = verifier.run_branch_fence_replay()
     mem_probe = verifier.probe_linear_memory(small_n=100, large_n=400)
     return {
         "command": "fault-replay",
-        "all_passed": faults.all_passed and mem_probe.is_linear_bounded,
+        "all_passed": faults.all_passed
+        and mem_probe.is_linear_bounded
+        and bool(branch_fence["all_passed"]),
         "fault_replay": faults.to_dict(),
+        "branch_fence_replay": branch_fence,
         "memory_probe": mem_probe.to_dict(),
     }
 

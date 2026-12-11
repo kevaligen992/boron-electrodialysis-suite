@@ -77,6 +77,7 @@ class ElectrodialysisRouter:
             return HTTPStatus.OK, {
                 "status": "ok",
                 "active_revision": self._pipeline.store.get_active_revision(),
+                "epoch": self._pipeline.store.get_epoch(),
             }
 
         if verb == "GET" and route == "/routes":
@@ -99,6 +100,11 @@ class ElectrodialysisRouter:
                     if payload.get("expected_revision") is None
                     else int(payload["expected_revision"])
                 )
+                expected_epoch = (
+                    None
+                    if payload.get("expected_epoch") is None
+                    else int(payload["expected_epoch"])
+                )
                 polarity_reversed = bool(payload.get("polarity_reversed", False))
                 micro_chunk = (
                     None
@@ -113,6 +119,7 @@ class ElectrodialysisRouter:
                     expected_revision=expected_rev,
                     polarity_reversed=polarity_reversed,
                     micro_chunk_size=micro_chunk,
+                    expected_epoch=expected_epoch,
                 )
                 status = (
                     HTTPStatus.OK
@@ -141,9 +148,15 @@ class ElectrodialysisRouter:
                 payload = self._parse_json_body(raw_body)
                 batch_key = str(payload["batch_key"])
                 reason = str(payload.get("reason", "late_shard_retraction"))
+                expected_epoch = (
+                    None
+                    if payload.get("expected_epoch") is None
+                    else int(payload["expected_epoch"])
+                )
                 result = self._pipeline.retract_stack_batch(
                     batch_key=batch_key,
                     reason=reason,
+                    expected_epoch=expected_epoch,
                 )
                 return HTTPStatus.OK, result
             except (KeyError, TypeError, ValueError) as exc:

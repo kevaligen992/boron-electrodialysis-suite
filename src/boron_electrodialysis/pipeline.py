@@ -9,7 +9,11 @@ from boron_electrodialysis.brine_cell_ingest import BrineCellIngestService, Inge
 from boron_electrodialysis.desalt_verifier import DesaltVerifierService
 from boron_electrodialysis.fouling_quarantine import FoulingPolicy, FoulingQuarantineService
 from boron_electrodialysis.ion_flux_align import FluxAlignmentConfig, IonFluxAlignService
-from boron_electrodialysis.membrane_wal_store import MembraneWalStoreService, RevisionConflictError
+from boron_electrodialysis.membrane_wal_store import (
+    EpochConflictError,
+    MembraneWalStoreService,
+    RevisionConflictError,
+)
 from boron_electrodialysis.stack_shard_merge import ShardMergePolicy, StackShardMergeService
 from boron_electrodialysis.voltage_accum import VoltageAccumConfig, VoltageAccumService
 
@@ -53,6 +57,7 @@ class ElectrodialysisPipeline:
         expected_revision: int | None = None,
         polarity_reversed: bool = False,
         micro_chunk_size: int | None = None,
+        expected_epoch: int | None = None,
     ) -> dict[str, object]:
         """Ingest, align, quarantine, merge, accumulate, and commit one stack payload."""
         with self._lock:
@@ -66,9 +71,14 @@ class ElectrodialysisPipeline:
                 }
 
             active_rev = self.store.get_active_revision()
+            active_epoch = self.store.get_epoch()
             exp_rev = active_rev if expected_revision is None else int(expected_revision)
             if exp_rev != active_rev:
                 raise RevisionConflictError(f"expected revision {exp_rev} != active {active_rev}")
+            if expected_epoch is not None and int(expected_epoch) != active_epoch:
+                raise EpochConflictError(
+                    f"expected branch epoch {expected_epoch} != active epoch {active_epoch}"
+                )
 
             next_rev = self.store.peek_next_revision()
             policy = IngestWindowPolicy(int(window_start_ms), int(window_cutoff_ms))
@@ -88,7 +98,8 @@ class ElectrodialysisPipeline:
                 report = self.merger.commit_shard(combined_shard, revision=next_rev)
                 step_result = self.accum.step_from_shards(micro_shards, next_rev, polarity_reversed)
                 receipt = self.store.commit_batch(
-                    batch_key, exp_rev, next_rev, combined_shard, report, self.accum.snapshot_state(), fouling.decisions
+                    batch_key, exp_rev, next_rev, combined_shard, report, self.accum.snapshot_state(),
+                    fouling.decisions, expected_epoch=expected_epoch,
                 )
             except Exception:
                 self._rollback_memory(active_rev)
@@ -105,17 +116,34 @@ class ElectrodialysisPipeline:
                 "predicted_score": self.accum.predict_desalination_score(report),
             }
 
-    def retract_stack_batch(self, batch_key: str, reason: str = "late_shard_retraction") -> dict[str, object]:
+    def retract_stack_batch(
+        self,
+        batch_key: str,
+        reason: str = "late_shard_retraction",
+        expected_epoch: int | None = None,
+    ) -> dict[str, object]:
         """Retract a previously committed stack batch via exact rational subtraction."""
         with self._lock:
             active_rev = self.store.get_active_revision()
+            active_epoch = self.store.get_epoch()
+            if expected_epoch is not None and int(expected_epoch) != active_epoch:
+                raise EpochConflictError(
+                    f"expected branch epoch {expected_epoch} != active epoch {active_epoch}"
+                )
             next_rev = self.store.peek_next_revision()
             retracted_shard = self.store.load_committed_shard(batch_key)
             try:
                 updated_report = self.merger.apply_retraction(retracted_shard, new_revision=next_rev)
                 self.quarantine.evaluate_aligned_cells((), membrane_revision=next_rev)
                 self.accum.commit_step(membrane_revision=next_rev, polarity_reversed=False)
-                receipt = self.store.retract_commit(batch_key, reason, updated_report, self.accum.snapshot_state())
+                receipt = self.store.retract_commit(
+                    batch_key, reason, updated_report, self.accum.snapshot_state(),
+                    expected_epoch=expected_epoch,
+                )
+                # Align the in-memory isolation set with the ledger's effective
+                # holds after this retraction deactivated the origin-revision rows.
+                active_hold_stacks = self.store.active_hold_stack_ids()
+                self.quarantine.reconcile_active_holds(active_hold_stacks, next_rev)
             except Exception:
                 self._rollback_memory(active_rev)
                 raise

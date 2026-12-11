@@ -18,6 +18,7 @@ from boron_electrodialysis.voltage_accum.contracts import VoltageWeightState
 
 from .contracts import (
     CommitReceipt,
+    EpochConflictError,
     LedgerStateSnapshot,
     RetractionReceipt,
     RevisionConflictError,
@@ -97,7 +98,8 @@ class MembraneWalStoreService:
                     "CREATE TABLE IF NOT EXISTS membrane_revisions ("
                     "revision INTEGER PRIMARY KEY, batch_key TEXT NOT NULL, status TEXT NOT NULL, "
                     "cell_count INTEGER NOT NULL, exact_signature_json TEXT NOT NULL, "
-                    "weights_json TEXT NOT NULL, reversal_count INTEGER NOT NULL, created_ts_ms INTEGER NOT NULL)"
+                    "weights_json TEXT NOT NULL, reversal_count INTEGER NOT NULL, "
+                    "created_ts_ms INTEGER NOT NULL, epoch INTEGER NOT NULL DEFAULT 1)"
                 )
                 self._conn.execute(
                     "CREATE TABLE IF NOT EXISTS stack_commits ("
@@ -109,16 +111,57 @@ class MembraneWalStoreService:
                     "id INTEGER PRIMARY KEY AUTOINCREMENT, revision INTEGER NOT NULL, stack_id TEXT NOT NULL, "
                     "status TEXT NOT NULL, attenuation REAL NOT NULL, reason TEXT NOT NULL, active INTEGER NOT NULL DEFAULT 1)"
                 )
+                # Branch-generation fence metadata. The epoch is monotonic across
+                # rollbacks: every rollback opens a new generation so late writers
+                # bound to a superseded branch can be rejected by token mismatch.
+                self._conn.execute(
+                    "CREATE TABLE IF NOT EXISTS ledger_meta ("
+                    "meta_key TEXT PRIMARY KEY, meta_value TEXT NOT NULL)"
+                )
+                self._migrate_legacy_schema()
                 cnt = int(self._conn.execute("SELECT COUNT(*) FROM membrane_revisions WHERE revision = 0").fetchone()[0])
                 if cnt == 0:
                     self._conn.execute(
-                        "INSERT INTO membrane_revisions VALUES (0, '__genesis__', 'active', 0, ?, ?, 0, ?)",
+                        "INSERT INTO membrane_revisions VALUES (0, '__genesis__', 'active', 0, ?, ?, 0, ?, 1)",
                         (json.dumps(list(ExactStackAccumulator().exact_key())), json.dumps([0.50, 0.30, 0.20]), int(time.time() * 1000)),
+                    )
+                meta_cnt = int(self._conn.execute("SELECT COUNT(*) FROM ledger_meta WHERE meta_key = 'epoch'").fetchone()[0])
+                if meta_cnt == 0:
+                    self._conn.execute(
+                        "INSERT INTO ledger_meta(meta_key, meta_value) VALUES ('epoch', '1')"
                     )
                 self._conn.execute("COMMIT")
             except Exception:
                 self._conn.execute("ROLLBACK")
                 raise
+
+    def _migrate_legacy_schema(self) -> None:
+        """Upgrade a ledger created by an older revision without epoch fencing."""
+        columns = {str(row["name"]) for row in self._conn.execute("PRAGMA table_info(membrane_revisions)")}
+        if "epoch" not in columns:
+            # SQLite fills the new NOT NULL column with the declared DEFAULT.
+            self._conn.execute(
+                "ALTER TABLE membrane_revisions ADD COLUMN epoch INTEGER NOT NULL DEFAULT 1"
+            )
+
+    def _current_epoch(self) -> int:
+        row = self._conn.execute(
+            "SELECT CAST(meta_value AS INTEGER) AS epoch FROM ledger_meta WHERE meta_key = 'epoch'"
+        ).fetchone()
+        return int(row["epoch"]) if row is not None else 1
+
+    def get_epoch(self) -> int:
+        """Return the active branch-generation fence token."""
+        with self._lock:
+            return self._current_epoch()
+
+    def active_hold_stack_ids(self) -> tuple[str, ...]:
+        """Return sorted stack ids that currently carry an active fouling hold."""
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT DISTINCT stack_id FROM fouling_holds WHERE active = 1 ORDER BY stack_id"
+            ).fetchall()
+            return tuple(str(row["stack_id"]) for row in rows)
 
     def _active_rev(self) -> int:
         row = self._conn.execute("SELECT COALESCE(MAX(revision), 0) FROM membrane_revisions WHERE status = 'active'").fetchone()
@@ -137,9 +180,14 @@ class MembraneWalStoreService:
 
     def _receipt_from_row(self, batch_key: str, row: sqlite3.Row, replay: bool) -> CommitReceipt:
         rev = int(row["revision"])
+        try:
+            epoch = int(row["epoch"])
+        except (IndexError, KeyError):
+            epoch = 1
         return CommitReceipt(
             batch_key=batch_key,
             revision=rev,
+            epoch=epoch,
             idempotent_replay=replay,
             cell_count=int(row["cell_count"]),
             exact_signature=_parse_sig(str(row["exact_signature_json"])),
@@ -161,7 +209,7 @@ class MembraneWalStoreService:
         """Lookup an already committed batch key for idempotent replay."""
         with self._lock:
             row = self._conn.execute(
-                "SELECT sc.revision, mr.weights_json, mr.exact_signature_json, mr.cell_count "
+                "SELECT sc.revision, mr.weights_json, mr.exact_signature_json, mr.cell_count, mr.epoch "
                 "FROM stack_commits sc JOIN membrane_revisions mr ON mr.revision = sc.revision "
                 "WHERE sc.batch_key = ? AND sc.status = 'committed'",
                 (batch_key,),
@@ -177,22 +225,46 @@ class MembraneWalStoreService:
         report: ReducedStackReport,
         weight_state: VoltageWeightState,
         decisions: Sequence[QuarantineDecision],
+        expected_epoch: int | None = None,
     ) -> CommitReceipt:
-        """Atomically persist revision, stack shard, and fouling holds via BEGIN IMMEDIATE."""
+        """Atomically persist revision, stack shard, and fouling holds via BEGIN IMMEDIATE.
+
+        Revision numbers are globally monotonic and never reused across rollbacks
+        (the higher-version fencing choice). The monotonic ``epoch`` additionally
+        identifies the branch generation opened by the latest rollback; a write
+        carrying a stale ``expected_epoch`` is rejected. A batch key sealed by a
+        rollback (``rolled_back``) can never be resurrected under the same key.
+        """
         if not batch_key.strip():
             raise StoreError("batch_key must be non-empty")
         with self._lock:
             self._conn.execute("BEGIN IMMEDIATE")
             try:
                 existing = self._conn.execute(
-                    "SELECT sc.revision, sc.status, mr.weights_json, mr.exact_signature_json, mr.cell_count "
-                    "FROM stack_commits sc JOIN membrane_revisions mr ON mr.revision = sc.revision WHERE sc.batch_key = ?",
+                    "SELECT sc.revision, sc.status, mr.weights_json, mr.exact_signature_json, "
+                    "mr.cell_count, mr.epoch "
+                    "FROM stack_commits sc JOIN membrane_revisions mr ON mr.revision = sc.revision "
+                    "WHERE sc.batch_key = ?",
                     (batch_key,),
                 ).fetchone()
                 if existing is not None and existing["status"] == "committed":
                     receipt = self._receipt_from_row(batch_key, existing, replay=True)
                     self._conn.execute("COMMIT")
                     return receipt
+
+                current_epoch = self._current_epoch()
+                if expected_epoch is not None and int(expected_epoch) != current_epoch:
+                    raise EpochConflictError(
+                        f"expected branch epoch {expected_epoch} != active epoch {current_epoch}: "
+                        "a rollback opened a new generation; refresh the ledger fence and retry"
+                    )
+
+                if existing is not None and existing["status"] == "rolled_back":
+                    raise RevisionConflictError(
+                        f"batch_key {batch_key!r} was isolated by a rollback in a prior branch "
+                        f"generation (revision {int(existing['revision'])}); late old-generation write "
+                        "is blocked — submit it under a new batch_key on the current branch"
+                    )
 
                 active_rev = self._active_rev()
                 if expected_revision != active_rev:
@@ -203,9 +275,11 @@ class MembraneWalStoreService:
 
                 now_ms = int(time.time() * 1000)
                 self._conn.execute(
-                    "INSERT INTO membrane_revisions VALUES (?, ?, 'active', ?, ?, ?, ?, ?)",
+                    "INSERT INTO membrane_revisions "
+                    "(revision, batch_key, status, cell_count, exact_signature_json, weights_json, "
+                    "reversal_count, created_ts_ms, epoch) VALUES (?, ?, 'active', ?, ?, ?, ?, ?, ?)",
                     (allocated_revision, batch_key, report.cell_count, json.dumps(list(report.exact_signature)),
-                     json.dumps(list(weight_state.weights)), weight_state.reversal_count, now_ms),
+                     json.dumps(list(weight_state.weights)), weight_state.reversal_count, now_ms, current_epoch),
                 )
                 self._conn.execute(
                     "INSERT OR REPLACE INTO stack_commits VALUES (?, ?, 'committed', ?, ?, ?)",
@@ -224,6 +298,7 @@ class MembraneWalStoreService:
                 return CommitReceipt(
                     batch_key=batch_key,
                     revision=allocated_revision,
+                    epoch=current_epoch,
                     idempotent_replay=False,
                     cell_count=report.cell_count,
                     exact_signature=report.exact_signature,
@@ -250,6 +325,7 @@ class MembraneWalStoreService:
         reason: str = "late_shard_retraction",
         updated_report: ReducedStackReport | None = None,
         weight_state: VoltageWeightState | None = None,
+        expected_epoch: int | None = None,
     ) -> RetractionReceipt:
         """Mark an active batch commit retracted and return its exact shard delta."""
         with self._lock:
@@ -260,9 +336,20 @@ class MembraneWalStoreService:
                 ).fetchone()
                 if row is None or row["status"] != "committed":
                     raise StoreError(f"batch_key {batch_key} cannot be retracted")
+                current_epoch = self._current_epoch()
+                if expected_epoch is not None and int(expected_epoch) != current_epoch:
+                    raise EpochConflictError(
+                        f"expected branch epoch {expected_epoch} != active epoch {current_epoch}: "
+                        "stale-generation retraction rejected"
+                    )
                 retracted_shard = deserialize_accumulator(str(row["shard_json"]))
                 orig_rev = int(row["revision"])
                 retract_rev = self._next_rev()
+                deactivated_rows = self._conn.execute(
+                    "SELECT DISTINCT stack_id FROM fouling_holds WHERE revision = ? AND active = 1 ORDER BY stack_id",
+                    (orig_rev,),
+                ).fetchall()
+                deactivated_hold_stacks = tuple(str(r["stack_id"]) for r in deactivated_rows)
                 self._conn.execute("UPDATE stack_commits SET status = 'retracted' WHERE batch_key = ?", (batch_key,))
                 self._conn.execute("UPDATE fouling_holds SET active = 0 WHERE revision = ?", (orig_rev,))
                 sig = list(updated_report.exact_signature if updated_report else ExactStackAccumulator().exact_key())
@@ -270,17 +357,32 @@ class MembraneWalStoreService:
                 rev_cnt = weight_state.reversal_count if weight_state else 0
                 cell_cnt = updated_report.cell_count if updated_report else 0
                 self._conn.execute(
-                    "INSERT INTO membrane_revisions VALUES (?, ?, 'active', ?, ?, ?, ?, ?)",
-                    (retract_rev, f"retract:{batch_key}", cell_cnt, json.dumps(sig), json.dumps(wts), rev_cnt, int(time.time() * 1000)),
+                    "INSERT INTO membrane_revisions "
+                    "(revision, batch_key, status, cell_count, exact_signature_json, weights_json, "
+                    "reversal_count, created_ts_ms, epoch) VALUES (?, ?, 'active', ?, ?, ?, ?, ?, ?)",
+                    (retract_rev, f"retract:{batch_key}", cell_cnt, json.dumps(sig), json.dumps(wts),
+                     rev_cnt, int(time.time() * 1000), current_epoch),
                 )
                 self._conn.execute("COMMIT")
-                return RetractionReceipt(batch_key, orig_rev, retract_rev, retracted_shard, reason)
+                return RetractionReceipt(
+                    batch_key, orig_rev, retract_rev, retracted_shard, reason,
+                    deactivated_hold_stacks=deactivated_hold_stacks, epoch=current_epoch,
+                )
             except Exception:
                 self._conn.execute("ROLLBACK")
                 raise
 
     def rollback_to_revision(self, target_revision: int) -> RollbackReceipt:
-        """Roll back ledger to target_revision and deactivate superseded commits/holds."""
+        """Roll back ledger to target_revision and reconcile the whole branch state.
+
+        Beyond sealing history rows newer than the target, this reconciles the
+        lifecycle side effects of retractions whose revision point was crossed by
+        the rollback: a batch committed at/before the target but retracted only on
+        the sealed segment is restored to ``committed`` and its fouling holds are
+        reactivated, so batch status, isolation records, and the target ledger
+        weights describe exactly the same state. Every rollback also advances the
+        monotonic branch ``epoch`` fence for subsequent writes.
+        """
         with self._lock:
             self._conn.execute("BEGIN IMMEDIATE")
             try:
@@ -293,20 +395,68 @@ class MembraneWalStoreService:
                 prev_rev = self._active_rev()
                 if target_revision > prev_rev:
                     raise StoreError(f"target revision {target_revision} exceeds active {prev_rev}")
+
+                # Isolate commits that were still active beyond the target point.
                 iso_commits = int(self._conn.execute(
-                    "UPDATE stack_commits SET status = 'rolled_back' WHERE revision > ? AND status = 'committed'",
+                    "UPDATE stack_commits SET status = 'rolled_back' "
+                    "WHERE revision > ? AND status = 'committed'",
                     (target_revision,),
                 ).rowcount)
+                # Commits already retracted inside the sealed segment are sealed too.
+                self._conn.execute(
+                    "UPDATE stack_commits SET status = 'rolled_back' "
+                    "WHERE revision > ? AND status = 'retracted'",
+                    (target_revision,),
+                )
                 iso_holds = int(self._conn.execute(
                     "UPDATE fouling_holds SET active = 0 WHERE revision > ? AND active = 1",
                     (target_revision,),
                 ).rowcount)
+
+                # Restore batches whose retraction crossed the rollback point:
+                # a 'retracted' commit at/before T is live at T unless a
+                # 'retract:<key>' revision exists at or before T (a retraction
+                # that belongs to the retained prefix).
+                restored_commits = int(self._conn.execute(
+                    "UPDATE stack_commits SET status = 'committed' "
+                    "WHERE status = 'retracted' AND revision <= ? "
+                    "AND NOT EXISTS ("
+                    "SELECT 1 FROM membrane_revisions mr "
+                    "WHERE mr.batch_key = 'retract:' || stack_commits.batch_key "
+                    "AND mr.revision <= ?)",
+                    (target_revision, target_revision),
+                ).rowcount)
+
+                # Reactivate isolation rows attached to batches effective at T
+                # (e.g. holds deactivated by the crossed retraction).
+                restored_holds = int(self._conn.execute(
+                    "UPDATE fouling_holds SET active = 1 "
+                    "WHERE active = 0 AND revision <= ? "
+                    "AND revision IN (SELECT revision FROM stack_commits WHERE status = 'committed')",
+                    (target_revision,),
+                ).rowcount)
+
                 self._conn.execute(
                     "UPDATE membrane_revisions SET status = 'rolled_back' WHERE revision > ? AND status = 'active'",
                     (target_revision,),
                 )
+
+                meta_row = self._conn.execute(
+                    "SELECT meta_value FROM ledger_meta WHERE meta_key = 'epoch'"
+                ).fetchone()
+                new_epoch = int(str(meta_row["meta_value"])) + 1 if meta_row is not None else 1
+                self._conn.execute(
+                    "UPDATE ledger_meta SET meta_value = ? WHERE meta_key = 'epoch'",
+                    (str(new_epoch),),
+                )
                 self._conn.execute("COMMIT")
-                return RollbackReceipt(prev_rev, target_revision, iso_commits, iso_holds, _parse_weights(str(target["weights_json"])))
+                return RollbackReceipt(
+                    prev_rev, target_revision, iso_commits, iso_holds,
+                    _parse_weights(str(target["weights_json"])),
+                    epoch=new_epoch,
+                    restored_commits=restored_commits,
+                    restored_holds=restored_holds,
+                )
             except Exception:
                 self._conn.execute("ROLLBACK")
                 raise
@@ -320,10 +470,12 @@ class MembraneWalStoreService:
                 "SELECT revision, stack_id, status, attenuation, reason FROM fouling_holds WHERE active = 1 ORDER BY revision, stack_id"
             ).fetchall()
             revs = self._conn.execute(
-                "SELECT revision, batch_key, status, cell_count, weights_json, reversal_count FROM membrane_revisions ORDER BY revision"
+                "SELECT revision, batch_key, status, cell_count, weights_json, reversal_count, epoch "
+                "FROM membrane_revisions ORDER BY revision"
             ).fetchall()
             return LedgerStateSnapshot(
                 active_revision=active_rev,
+                epoch=self._current_epoch(),
                 total_active_commits=commit_cnt,
                 active_holds=tuple(dict(r) for r in holds),
                 revisions=tuple(
@@ -334,6 +486,7 @@ class MembraneWalStoreService:
                         "cell_count": int(r["cell_count"]),
                         "weights": json.loads(r["weights_json"]),
                         "reversal_count": int(r["reversal_count"]),
+                        "epoch": int(r["epoch"]),
                     }
                     for r in revs
                 ),

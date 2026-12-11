@@ -245,3 +245,26 @@ class FoulingQuarantineService:
             if rev > target_revision:
                 del self._revision_history[rev]
         return dict(self._active_holds)
+
+    def reconcile_active_holds(
+        self,
+        active_stack_ids: Iterable[str],
+        membrane_revision: int,
+    ) -> dict[str, QuarantineDecision]:
+        """Align in-memory holds with the ledger's effective active isolation set.
+
+        Used after a retraction whose ledger side effects deactivated holds at the
+        retracted batch's origin revision. Decision objects for stacks still under
+        isolation are preserved; holds no longer effective are dropped. The
+        resulting cumulative set is snapshotted at ``membrane_revision`` so a
+        later rollback can restore the exact same state.
+        """
+        wanted = {str(sid) for sid in active_stack_ids}
+        self._active_holds = {
+            stack_id: decision
+            for stack_id, decision in self._active_holds.items()
+            if stack_id in wanted
+        }
+        self._active_revision = membrane_revision
+        self._revision_history[membrane_revision] = dict(self._active_holds)
+        return dict(self._active_holds)
